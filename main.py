@@ -1,6 +1,7 @@
 """main.py: janela (GLFW) + contexto OpenGL 3.3 core + laço principal."""
 import sys
 import glfw
+import config as cfg
 from game import Game, WIDTH, HEIGHT
 
 
@@ -13,7 +14,7 @@ def main():
     glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)        # necessário no macOS
     glfw.window_hint(glfw.RESIZABLE, False)
 
-    window = glfw.create_window(WIDTH, HEIGHT, "Cyber Delivery: Entrega no Setor 404", None, None)
+    window = glfw.create_window(WIDTH, HEIGHT, cfg.WINDOW_TITLE, None, None)
     if not window:
         glfw.terminate()
         sys.exit("Falha ao criar a janela")
@@ -26,7 +27,7 @@ def main():
     last = glfw.get_time()
     while not glfw.window_should_close(window):
         now = glfw.get_time()
-        dt = min(now - last, 0.05)       # Delta Time (limitado para evitar saltos)
+        dt = min(now - last, cfg.MAX_DELTA)       # Delta Time (limitado para evitar saltos)
         last = now
 
         glfw.poll_events()

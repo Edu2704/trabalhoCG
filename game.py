@@ -1,184 +1,297 @@
-"""Game.py equivalente: máquina de estados + laço de atualização/renderização."""
+"""game.py: maquina de estados + laco de atualizacao/renderizacao (R10, R13).
+
+Mecanica: o drone voa livre em 2D, pega caixas com a garra (ESPACO) e as leva
+ate um ponto de entrega para pontuar. Os niveis ficam em level.py.
+"""
 import math
 import os
 import random
 import glfw
 from OpenGL.GL import *
 
+import config as cfg
 from shader import Shader
 from texture import Texture
-from game_object import GameObject, ortho
+from game_object import GameObject, ortho, identity
 from controls import Controls, START, RESTART, QUIT
+from hud import Hud
+from particles import ParticleSystem
+from audio import Audio
+from claw import Claw
+from level import LevelManager
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+WIDTH, HEIGHT = cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT        # reexportados p/ main.py
 
-WIDTH, HEIGHT = 800, 600
-MAX_LIVES = 3
-WIN_SCORE = 1000                     # R13: pontuação-alvo
-TEAM = "Equipe: Eduardo, Mayk, Thomas" 
-
-# Desafio adicional: EFEITO PARALLAX -> (textura, tamanho do tile em px, velocidade em px/s)
-# camadas mais distantes rolam mais devagar que as mais próximas.
-PARALLAX = [("space", 256, 25), ("stars", 256, 80), ("grid", 128, 220)]
-
-MENU, PLAYING, GAME_OVER, WIN = range(4)
+MENU, PLAYING, LEVEL_CLEAR, GAME_OVER, WIN = range(5)
 
 
 class Game:
     def __init__(self, window):
         self.window = window
         self.controls = Controls(window)
+        self.levels = LevelManager()
         self.state = MENU
         self.time = 0.0
 
-        glEnable(GL_BLEND)                                   # [OpenGL] transparência
+        glEnable(GL_BLEND)                                    # [OpenGL] transparencia
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-        glClearColor(0.02, 0.02, 0.08, 1.0)
+        glClearColor(*cfg.COLOR_BG)
 
-        self.shader = Shader()
-        self.projection = ortho(0, WIDTH, 0, HEIGHT)         # R05
-        self.view = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+        self.shader = Shader()                                # R03
+        self.projection = ortho(0, WIDTH, 0, HEIGHT)          # R05
+        self.view = identity()
 
-        # R06: texturas carregadas de assets/*.png (Pillow -> glTexImage2D)
         tex = lambda name, **kw: Texture.from_file(os.path.join(ASSETS, name + ".png"), **kw)
-        self.tex_drone = tex("drone")
-        self.tex_packet = tex("packet", smooth=False)
+        self.tex_box = tex("crate", smooth=False)             # R06
+        self.tex_pad = tex("pad")
         self.tex_obstacle = tex("obstacle")
 
-        # Desafio adicional - EFEITO PARALLAX: uma camada de fundo (quad de tela cheia) por entrada
-        self.layers = []
-        for name, tile, speed in PARALLAX:
+        self.layers = self._build_parallax(tex)
+        self.player = self._build_drone(tex)
+        self.claw = Claw(tex("prong", smooth=False))
+        self.hud = Hud()
+        self.particles = ParticleSystem(tex("spark"))
+        self.audio = Audio()
+
+        self.boxes, self.pads, self.obstacles = [], [], []
+        self.carried = None
+
+    def _build_parallax(self, tex):
+        layers = []
+        for name, tile, speed in cfg.PARALLAX_LAYERS:
             layer = GameObject(WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT,
                                tex(name, wrap=GL_REPEAT, smooth=False))
             layer.uv_scale = (WIDTH / tile, HEIGHT / tile)
             layer.tile, layer.speed = tile, speed
-            self.layers.append(layer)
-        self.player = GameObject(100, HEIGHT / 2, 64, 32, self.tex_drone, hitbox=0.8)
-        self.text_quad = GameObject(0, 0, 1, 1)              # quad reutilizado p/ texto
-        self.text_cache = {}
+            layers.append(layer)
+        return layers
 
-        self.obstacles, self.packets = [], []
-        self.reset()
+    def _build_drone(self, tex):
+        drone = GameObject(cfg.DRONE_START_X, HEIGHT / 2, cfg.DRONE_WIDTH, cfg.DRONE_HEIGHT,
+                           tex("drone", smooth=False), hitbox=cfg.DRONE_HITBOX)
+        drone.uv_scale = (1.0 / cfg.DRONE_FRAMES, 1.0)        # amostra 1 quadro do spritesheet
+        return drone
 
-    # ---------- R14: reinício completo ----------
-    def reset(self):
-        for o in self.obstacles + self.packets:
-            o.destroy()
-        self.obstacles, self.packets = [], []
-        self.lives = MAX_LIVES
-        self.survival = 0.0
-        self.collected = 0
+    # ---------- ciclo de vida da partida ----------
+    def reset(self):                                          # R14: reinicio completo
+        self.levels.reset()
+        self.lives = cfg.START_LIVES
+        self.score = 0
+        self._load_level()
+
+    def _load_level(self):
+        self._clear_entities()
+        data = self.levels.data
+        self.boxes = [self._make_box(x, y) for x, y in data["boxes"]]
+        self.pads = [self._make_pad(x, y) for x, y in data["pads"]]
+        self.to_deliver = len(self.boxes)
+        self.obstacle_interval = data["obstacle_interval"]
+        self.spawn_obs_t = self.obstacle_interval
         self.invuln = 0.0
-        self.spawn_obs_t = 1.0
-        self.spawn_pkt_t = 2.0
-        self.player.x, self.player.y = 100, HEIGHT / 2
+        self.carried = None
+        self.player.x, self.player.y = cfg.DRONE_START_X, HEIGHT / 2
         self.player.angle = 0.0
 
-    @property
-    def score(self):
-        return int(self.survival * 10) + self.collected * 50
+    def _clear_entities(self):
+        for e in self.boxes + self.pads + self.obstacles:
+            e.destroy()
+        if self.carried:
+            self.carried.destroy()
+        self.boxes, self.pads, self.obstacles, self.carried = [], [], [], None
+        self.particles.clear()
 
-    # ---------- entrada ----------
+    def _make_box(self, x, y):
+        return GameObject(x, y, cfg.BOX_SIZE, cfg.BOX_SIZE, self.tex_box)
+
+    def _make_pad(self, x, y):
+        return GameObject(x, y, cfg.PAD_SIZE, cfg.PAD_SIZE, self.tex_pad)
+
     def on_key(self, key, action):
         act = self.controls.action_for(key, action)
         if act == QUIT:
             glfw.set_window_should_close(self.window, True)
-        elif act == START and self.state == MENU:            # R08
-            self.reset()
-            self.state = PLAYING
-        elif act == RESTART and self.state in (GAME_OVER, WIN):   # R14
-            self.reset()
-            self.state = PLAYING
+        elif act == START and self.state == MENU:             # R08
+            self._begin_play()
+        elif act == START and self.state == PLAYING:
+            self._grab_or_deliver()
+        elif act == RESTART and self.state in (GAME_OVER, WIN):
+            self._begin_play()
 
-    # ---------- atualização ----------
+    def _begin_play(self):
+        self.reset()
+        self.state = PLAYING
+        self.audio.play("start")
+
+    # ---------- atualizacao ----------
     def update(self, dt):
         self.time += dt
-        # R07 + parallax: cada camada rola numa velocidade (translação contínua das coords. de textura)
-        boost = 1.0 if self.state == PLAYING else 0.4
+        self._scroll_parallax(dt)
+        if self.state == MENU:
+            self._menu_hover()
+            return
+        if self.state == LEVEL_CLEAR:
+            self._advance_after_pause(dt)
+            return
+        if self.state != PLAYING:
+            self.particles.update(dt)
+            return
+        self._update_player(dt)
+        self._update_scene(dt)
+        self.particles.update(dt)
+        self._collisions()
+
+    def _scroll_parallax(self, dt):                           # R07 + parallax
+        if self.state == MENU:
+            boost = cfg.PARALLAX_MENU_BOOST
+        elif self.state == PLAYING and self.controls.boosting():
+            boost = cfg.BOOST_FACTOR
+        else:
+            boost = 1.0
         for layer in self.layers:
             u, v = layer.uv_offset
             layer.uv_offset = ((u + layer.speed * boost * dt / layer.tile) % 1.0, v)
 
-        if self.state == MENU:
-            self.player.y = HEIGHT / 2 - 40 + math.sin(self.time * 2) * 10
-            self.player.x = WIDTH / 2
-            return
-        if self.state != PLAYING:
-            return
+    def _menu_hover(self):
+        self.player.x = WIDTH / 2
+        self.player.y = self._pulse(HEIGHT / 2 - cfg.MENU_HOVER_DROP, cfg.MENU_HOVER_AMP, cfg.MENU_HOVER_RATE)
+        self._animate_drone()
 
-        self.survival += dt
-        self._update_player(dt)
-        self._spawn(dt)
-        self._update_entities(dt)
-        self._collisions()
+    def _pulse(self, base, amp, rate):
+        return base + amp * math.sin(self.time * rate)
 
-        if self.lives <= 0:
-            self.state = GAME_OVER                            # R13 derrota
-        elif self.score >= WIN_SCORE:
-            self.state = WIN                                  # R13 vitória
+    def _advance_after_pause(self, dt):
+        self.particles.update(dt)
+        self.clear_t -= dt
+        if self.clear_t <= 0:
+            self.levels.advance()
+            self._load_level()
+            self.state = PLAYING
+
+    def _animate_drone(self):                                 # R07: spritesheet do propulsor
+        frame = int(self.time * cfg.DRONE_ANIM_FPS) % cfg.DRONE_FRAMES
+        self.player.uv_offset = (frame / cfg.DRONE_FRAMES, 0.0)
 
     def _update_player(self, dt):
         p = self.player
-        dy = self.controls.vertical_axis()                    # R09
-        p.y += dy * 350 * dt
-        p.y = max(p.h / 2, min(HEIGHT - p.h / 2, p.y))        # R10: limites da tela
-        p.angle += (dy * 15 - p.angle) * min(1.0, 10 * dt)    # R04: inclinação suave
+        ax, ay = self.controls.horizontal_axis(), self.controls.vertical_axis()   # R09
+        speed = cfg.DRONE_SPEED * (cfg.BOOST_FACTOR if self.controls.boosting() else 1.0)
+        p.x = max(p.w / 2, min(WIDTH - p.w / 2, p.x + ax * speed * dt))            # R10: limites
+        p.y = max(p.h / 2, min(HEIGHT - p.h / 2, p.y + ay * speed * dt))
+        p.angle += (ay * cfg.DRONE_TILT_MAX - p.angle) * min(1.0, cfg.DRONE_TILT_SMOOTH * dt)  # R04
+        self._animate_drone()
+        self.claw.update(dt, grabbing=self.carried is not None)
+        if self.carried:
+            self.carried.x, self.carried.y = self.claw.tip(p)
+        self.particles.thrust(p.x - p.w / 2, p.y)
+        self._update_invuln(dt)
 
-        if self.invuln > 0:
-            self.invuln -= dt
-            blink = 0.5 + 0.5 * math.sin(self.time * 30)
-            p.tint = (1.0, 0.3 + 0.7 * blink, 0.3 + 0.7 * blink, 1.0)   # R03: cor ao sofrer dano
-            p.glow = 0.3 * blink
-        else:
+    def _update_invuln(self, dt):
+        p = self.player
+        if self.invuln <= 0:
             p.tint, p.glow = (1, 1, 1, 1), 0.0
+            return
+        self.invuln -= dt
+        blink = self._pulse(0.5, 0.5, cfg.DRONE_DAMAGE_BLINK_RATE)
+        channel = cfg.DRONE_DAMAGE_MIN + (1 - cfg.DRONE_DAMAGE_MIN) * blink
+        p.tint = (1.0, channel, channel, 1.0)                 # R03: vermelho pulsante ao sofrer dano
+        p.glow = cfg.DRONE_DAMAGE_GLOW * blink
 
-    def _spawn(self, dt):
-        difficulty = min(1.0, self.survival / 60)
-        self.spawn_obs_t -= dt
-        if self.spawn_obs_t <= 0:
-            o = GameObject(WIDTH + 40, random.uniform(40, HEIGHT - 40), 48, 48,
-                           self.tex_obstacle, hitbox=0.7)
-            o.vx = -random.uniform(250, 350) * (1 + difficulty)   # R10: velocidades variadas
-            self.obstacles.append(o)
-            self.spawn_obs_t = random.uniform(0.5, 1.1) * (1.0 - 0.4 * difficulty)
-        self.spawn_pkt_t -= dt
-        if self.spawn_pkt_t <= 0:
-            k = GameObject(WIDTH + 40, random.uniform(40, HEIGHT - 40), 28, 28, self.tex_packet)
-            k.vx = -220
-            self.packets.append(k)
-            self.spawn_pkt_t = random.uniform(1.5, 2.5)
+    def _update_scene(self, dt):
+        box_glow = self._pulse(cfg.BOX_GLOW_BASE, cfg.BOX_GLOW_AMP, cfg.BOX_PULSE_RATE)
+        for b in self.boxes:
+            b.glow = box_glow                                 # R04/R07: brilho pulsante (visibilidade)
+        pad_glow = self._pulse(cfg.PAD_GLOW_BASE, cfg.PAD_GLOW_AMP, cfg.PAD_PULSE_RATE)
+        for pad in self.pads:
+            pad.glow = pad_glow
+        self._update_obstacles(dt)
 
-    def _update_entities(self, dt):
+    def _update_obstacles(self, dt):
+        if self.obstacle_interval > 0:
+            self.spawn_obs_t -= dt
+            if self.spawn_obs_t <= 0:
+                self._spawn_obstacle()
         for o in self.obstacles:
-            o.x += o.vx * dt
-            o.angle += 60 * dt
-        for k in self.packets:
-            k.x += k.vx * dt
-            k.angle += 120 * dt                               # R04: rotação em Z
-            k.scale = 1.0 + 0.2 * math.sin(self.time * 6)     # R04: escala pulsante
-            k.glow = 0.2 + 0.2 * math.sin(self.time * 6)
-        for lst in (self.obstacles, self.packets):
-            for e in [e for e in lst if e.x < -60]:
-                e.destroy()
-                lst.remove(e)
+            o.move(dt)
+            o.angle += cfg.OBSTACLE_SPIN * dt                 # R04: rotacao
+        for o in [o for o in self.obstacles if o.x < cfg.DESPAWN_X]:
+            o.destroy()
+            self.obstacles.remove(o)
+
+    def _spawn_obstacle(self):
+        y = random.uniform(cfg.SPAWN_Y_MARGIN, HEIGHT - cfg.SPAWN_Y_MARGIN)
+        o = GameObject(WIDTH + cfg.SPAWN_X_MARGIN, y, cfg.OBSTACLE_SIZE, cfg.OBSTACLE_SIZE,
+                       self.tex_obstacle, hitbox=cfg.OBSTACLE_HITBOX)
+        o.vx = -random.uniform(cfg.OBSTACLE_SPEED_MIN, cfg.OBSTACLE_SPEED_MAX)
+        self.obstacles.append(o)
+        self.spawn_obs_t = self.obstacle_interval
+
+    # ---------- garra: pegar / entregar (R11) ----------
+    def _grab_or_deliver(self):
+        if self.carried is None:
+            self._try_grab()
+        else:
+            self._try_deliver_or_drop()
+
+    def _try_grab(self):
+        tip = self.claw.tip(self.player)
+        box = self._nearest(self.boxes, tip, cfg.CLAW_GRAB_RANGE)
+        if box:
+            self.boxes.remove(box)
+            self.carried = box
+            self.audio.play("start")
+
+    def _try_deliver_or_drop(self):
+        if self._nearest(self.pads, self.claw.tip(self.player), cfg.PAD_RANGE):
+            self._deliver()
+        else:
+            self.boxes.append(self.carried)                   # solta a caixa onde está
+            self.carried = None
+
+    def _deliver(self):
+        self.particles.burst_collect(*self.claw.tip(self.player))
+        self.audio.play("collect")
+        self.score += cfg.SCORE_PER_DELIVERY
+        self.carried.destroy()
+        self.carried = None
+        self.to_deliver -= 1
+        if self.to_deliver <= 0:
+            self._complete_level()
+
+    def _complete_level(self):
+        self.audio.play("win")
+        if self.levels.is_last:
+            self.state = WIN                                  # R13: vitoria
+        else:
+            self.state = LEVEL_CLEAR
+            self.clear_t = cfg.LEVEL_CLEAR_PAUSE
+
+    @staticmethod
+    def _nearest(entities, point, reach):
+        px, py = point
+        near = [e for e in entities if math.hypot(e.x - px, e.y - py) <= reach]
+        return min(near, key=lambda e: math.hypot(e.x - px, e.y - py), default=None)
 
     def _collisions(self):                                    # R11
-        for k in list(self.packets):
-            if self.player.collides(k):
-                self.collected += 1
-                k.destroy()
-                self.packets.remove(k)
         if self.invuln > 0:
             return
         for o in list(self.obstacles):
             if self.player.collides(o):
-                self.lives -= 1
-                self.invuln = 1.5
-                o.destroy()
-                self.obstacles.remove(o)
+                self._take_hit(o)
                 break
 
-    # ---------- renderização ----------
+    def _take_hit(self, obstacle):
+        self.lives -= 1
+        self.invuln = cfg.INVULN_SECONDS
+        self.particles.burst_explosion(obstacle.x, obstacle.y)
+        self.audio.play("hit")
+        obstacle.destroy()
+        self.obstacles.remove(obstacle)
+        if self.lives <= 0:
+            self.state = GAME_OVER                            # R13: derrota
+            self.audio.play("lose")
+
+    # ---------- renderizacao ----------
     def render(self, fb_w, fb_h):
         glViewport(0, 0, fb_w, fb_h)
         glClear(GL_COLOR_BUFFER_BIT)
@@ -189,37 +302,53 @@ class Game:
 
         for layer in self.layers:                             # parallax: do fundo para a frente
             layer.draw(self.shader)
-        if self.state in (PLAYING, GAME_OVER, WIN):
-            for k in self.packets:
-                k.draw(self.shader)
-            for o in self.obstacles:
-                o.draw(self.shader)
+        for pad in self.pads:
+            pad.draw(self.shader)
+        for b in self.boxes:
+            b.draw(self.shader)
+        for o in self.obstacles:
+            o.draw(self.shader)
         self.player.draw(self.shader)
+        if self.carried:
+            self.carried.draw(self.shader)
+        self.claw.draw(self.shader, self.player)
+        self.particles.draw(self.shader)
+        self._render_hud()
 
+    def _render_hud(self):
         if self.state == MENU:
-            self._text("CYBER DELIVERY", 56, WIDTH / 2, 480, (0, 220, 255))
-            self._text("Entrega no Setor 404", 28, WIDTH / 2, 425, (255, 255, 255))
-            self._text(TEAM, 20, WIDTH / 2, 160, (200, 200, 200))
-            self._text("Pressione ESPAÇO para Iniciar", 28, WIDTH / 2, 100, (255, 220, 0))
-        else:
-            self._text(f"Pontos: {self.score}", 24, 90, HEIGHT - 25, (255, 255, 255))
-            self._text(f"Vidas: {max(self.lives, 0)}", 24, WIDTH - 70, HEIGHT - 25, (255, 100, 100))
-            if self.state == GAME_OVER:
-                self._text("GAME OVER", 64, WIDTH / 2, 330, (255, 60, 80))
-                self._text("Pressione R para reiniciar", 28, WIDTH / 2, 270, (255, 255, 255))
-            elif self.state == WIN:
-                self._text("VITÓRIA! Entrega concluída", 48, WIDTH / 2, 330, (60, 255, 140))
-                self._text("Pressione R para reiniciar", 28, WIDTH / 2, 270, (255, 255, 255))
+            self._menu_screen()
+            return
+        self._status_bar()
+        if self.state == PLAYING:
+            self._hints()
+        elif self.state == LEVEL_CLEAR:
+            self._text("NÍVEL CONCLUÍDO", cfg.FONT_WIN, WIDTH / 2, 320, cfg.TEXT_WIN)
+        elif self.state == GAME_OVER:
+            self._end_screen("GAME OVER", cfg.FONT_GAMEOVER, cfg.TEXT_LOSE)
+        elif self.state == WIN:
+            self._end_screen("VITÓRIA! Entregas concluídas", cfg.FONT_WIN, cfg.TEXT_WIN)
 
-    def _text(self, text, size, x, y, color):
-        key = (text, size, color)
-        if key not in self.text_cache:
-            if len(self.text_cache) > 150:                    # evita crescer sem limite
-                for t in self.text_cache.values():
-                    t.delete()
-                self.text_cache.clear()
-            self.text_cache[key] = Texture.from_text(text, size, color)
-        tex = self.text_cache[key]
-        q = self.text_quad
-        q.texture, q.x, q.y, q.w, q.h = tex, x, y, tex.width, tex.height
-        q.draw(self.shader)
+    def _text(self, content, size, x, y, color):
+        self.hud.text(self.shader, content, size, x, y, color)
+
+    def _menu_screen(self):
+        cx = WIDTH / 2
+        self._text(cfg.GAME_TITLE, cfg.FONT_TITLE, cx, 480, cfg.TEXT_TITLE)
+        self._text(cfg.GAME_SUBTITLE, cfg.FONT_SUBTITLE, cx, 425, cfg.TEXT_WHITE)
+        self._text(cfg.TEAM, cfg.FONT_SMALL, cx, 160, cfg.TEXT_TEAM)
+        self._text("Pressione ESPAÇO para Iniciar", cfg.FONT_SUBTITLE, cx, 100, cfg.TEXT_PROMPT)
+
+    def _status_bar(self):
+        self._text(f"Pontos: {self.score}", cfg.FONT_HUD, 90, HEIGHT - 25, cfg.TEXT_WHITE)
+        self._text(f"Vidas: {max(self.lives, 0)}", cfg.FONT_HUD, WIDTH - 70, HEIGHT - 25, cfg.TEXT_LIVES)
+        self._text(f"{self.levels.data['name']}  ·  Entregar: {self.to_deliver}",
+                   cfg.FONT_SMALL, WIDTH / 2, HEIGHT - 24, cfg.TEXT_LEVEL)
+
+    def _hints(self):
+        for i, line in enumerate(self.levels.data["hints"]):
+            self._text(line, cfg.FONT_SMALL, WIDTH / 2, 70 - i * 26, cfg.TEXT_HINT)
+
+    def _end_screen(self, title, size, color):
+        self._text(title, size, WIDTH / 2, 330, color)
+        self._text("Pressione R para reiniciar", cfg.FONT_SUBTITLE, WIDTH / 2, 270, cfg.TEXT_WHITE)
