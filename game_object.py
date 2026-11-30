@@ -1,4 +1,4 @@
-"""GameObject.py equivalente (R01, R02, R04, R11): entidade com VAO/VBO próprio."""
+"""GameObject.py (R01, R02, R04, R11): entidade com VAO/VBO próprio + utilitários de matriz."""
 import ctypes
 import numpy as np
 from OpenGL.GL import *
@@ -14,14 +14,33 @@ def ortho(l, r, b, t, n=-1.0, f=1.0):
     ], dtype=np.float32)
 
 
-def model_matrix(x, y, w, h, angle_deg):
-    """R04: Model = Translação * Rotação(Z) * Escala."""
+def identity():
+    return np.eye(4, dtype=np.float32)
+
+
+def translate(x, y):
+    m = np.eye(4, dtype=np.float32)
+    m[0, 3], m[1, 3] = x, y
+    return m
+
+
+def rotate_z(angle_deg):
     a = np.radians(angle_deg)
     c, s = np.cos(a), np.sin(a)
-    T = np.array([[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, 0], [0, 0, 0, 1]], np.float32)
-    R = np.array([[c, -s, 0, 0], [s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], np.float32)
-    S = np.array([[w, 0, 0, 0], [0, h, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], np.float32)
-    return T @ R @ S
+    m = np.eye(4, dtype=np.float32)
+    m[0, 0], m[0, 1], m[1, 0], m[1, 1] = c, -s, s, c
+    return m
+
+
+def scale(w, h):
+    m = np.eye(4, dtype=np.float32)
+    m[0, 0], m[1, 1] = w, h
+    return m
+
+
+def model_matrix(x, y, w, h, angle_deg):
+    """R04: Model = Translação * Rotação(Z) * Escala."""
+    return translate(x, y) @ rotate_z(angle_deg) @ scale(w, h)
 
 
 # R01: quad centrado na origem = 2 triângulos (GL_TRIANGLES), cada vértice = (x, y, u, v)
@@ -69,14 +88,22 @@ class GameObject:
         glDeleteVertexArrays(1, [self.vao])
         glDeleteBuffers(1, [self.vbo])
 
+    def move(self, dt):
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+
     # ---------- desenho ----------
     def draw(self, shader):
-        shader.set_mat4("uModel", model_matrix(self.x, self.y, self.w * self.scale,
-                                               self.h * self.scale, self.angle))
+        model = model_matrix(self.x, self.y, self.w * self.scale, self.h * self.scale, self.angle)
+        self.draw_with(shader, model, self.glow)
+
+    def draw_with(self, shader, model, glow=0.0):
+        """Desenha o quad com uma matriz Model explícita (usado pela garra hierárquica)."""
+        shader.set_mat4("uModel", model)
         shader.set_vec2("uUVScale", *self.uv_scale)
         shader.set_vec2("uUVOffset", *self.uv_offset)
         shader.set_vec4("uTint", *self.tint)
-        shader.set_float("uGlow", self.glow)
+        shader.set_float("uGlow", glow)
         if self.texture:
             self.texture.bind(0)
         glBindVertexArray(self.vao)
