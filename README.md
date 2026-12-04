@@ -70,7 +70,6 @@ Para alterar uma **propriedade visual pelo shader** (ex.: deixar tudo mais claro
 | `assets/*.png` | Texturas usadas no jogo |
 
 ## Desafios gráficos adicionais
-O trabalho exige **pelo menos um** recurso extra; aqui há três:
 
 1. **Efeito parallax** (`config.PARALLAX_LAYERS`, `game.py::_scroll_parallax`): 3 camadas de fundo (nebulosa 25 px/s, estrelas 80 px/s, grade 220 px/s). Cada camada é um quad de tela cheia com textura `GL_REPEAT`; a cada frame o `uv_offset` avança conforme a velocidade da camada e o vertex shader soma esse deslocamento às coordenadas de textura. Camadas mais próximas rolam mais rápido → profundidade.
 2. **Animação por spritesheet** (`assets/drone.png`, `game.py::_animate_drone`): o drone é uma tira de 4 quadros (384×48). `uv_scale = (1/4, 1)` amostra um quadro e `uv_offset.x = quadro/4` escolhe qual, animando o propulsor no tempo.
@@ -108,4 +107,4 @@ O trabalho exige **pelo menos um** recurso extra; aqui há três:
 - **Recurso adicional:** parallax, spritesheet e partículas (seção acima).
 
 ## Créditos e licenças
-Todas as imagens de `assets/` são geradas por código (`texture.py`/`make_assets.py`) e todos os efeitos sonoros são sintetizados por código (`audio.py`); nenhum recurso externo é usado. Texto da HUD rasterizado com a fonte DejaVu Sans (ou Arial, se disponível) via Pillow. Áudio tocado por `pygame.mixer` (apenas reprodução — toda a renderização é OpenGL + GLFW). Para trocar por arte ou som de terceiros, mantenha o nome do arquivo e cite a fonte e a licença aqui.
+Todas as imagens de `assets/` são geradas por código (`texture.py`/`make_assets.py`) e todos os efeitos sonoros são sintetizados por código (`audio.py`); nenhum recurso externo é usado. Texto da HUD rasterizado com a fonte DejaVu Sans (ou Arial, se disponível) via Pillow. Áudio tocado por `pygame.mixer` (apenas reprodução — toda a renderização é OpenGL + GLFW).
